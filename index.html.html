@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Road Guardian 3D</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#87CEEB;font-family:Arial,Helvetica,sans-serif;user-select:none}
+canvas{display:block}
+#hud{position:fixed;inset:0;pointer-events:none;color:#fff;font-weight:bold;text-shadow:0 2px 4px #000}
+.t{position:absolute;font-size:26px}
+#flash{position:absolute;inset:0;opacity:0}
+#msg{position:absolute;left:0;right:0;top:28%;text-align:center;font-size:38px;line-height:1.35;padding:0 20px}
+#keys{position:absolute;left:0;right:0;bottom:14px;display:flex;justify-content:center;gap:12px;pointer-events:auto}
+.k{width:84px;background:rgba(25,28,40,.85);border:3px solid #fff;border-radius:14px;text-align:center;padding:6px 0;font-size:34px;cursor:pointer}
+.k img{width:58px;height:58px;display:block;margin:0 auto}
+</style>
+</head>
+<body>
+<div id="hud">
+  <div class="t" id="score" style="left:20px;top:14px"></div>
+  <div class="t" id="speed" style="left:20px;top:50px"></div>
+  <div class="t" id="time" style="right:20px;top:14px"></div>
+  <div id="flash"></div>
+  <div id="msg"></div>
+  <div id="keys"></div>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+// ---------- Data (same values as the GDevelop guide; 1 unit = 1 cm) ----------
+const SPAWN_Z=-3600, WINDOW_Z=-1500, MISS_Z=250, DELETE_Z=700;
+const VMIN=350, VMAX=1600, GAIN=100, LOSS=150, GAME_TIME=90;
+const KEYS={ArrowLeft:1,ArrowDown:2,ArrowUp:3,ArrowRight:4};
+const ARROWS={1:'\u2190',2:'\u2193',3:'\u2191',4:'\u2192'};
+let score,speed,expected,state='ready',correct,elapsed,spawnT,active=null,signs=[];
+
+// ---------- Canvas textures ----------
+function mk(w,h,f){const c=document.createElement('canvas');c.width=w;c.height=h;f(c.getContext('2d'),w,h);return c}
+function signCanvas(t){return mk(256,256,g=>{
+  g.translate(128,128);g.textAlign='center';g.textBaseline='middle';
+  const oct=r=>{g.beginPath();for(let i=0;i<8;i++){const a=Math.PI/8+i*Math.PI/4;g.lineTo(r*Math.cos(a),r*Math.sin(a))}g.closePath()};
+  if(t==1){oct(124);g.fillStyle='#fff';g.fill();oct(111);g.fillStyle='#c8101e';g.fill();
+    g.fillStyle='#fff';g.font='bold 60px Arial';g.fillText('STOP',0,3)}
+  if(t==2){g.fillStyle='#c8101e';g.beginPath();g.moveTo(-118,-103);g.lineTo(118,-103);g.lineTo(0,112);g.fill();
+    g.fillStyle='#fff';g.beginPath();g.moveTo(-60,-70);g.lineTo(60,-70);g.lineTo(0,34);g.fill()}
+  if(t==3){g.fillStyle='#c8101e';g.beginPath();g.arc(0,0,120,0,7);g.fill();g.fillStyle='#fff';g.fillRect(-80,-20,160,40)}
+  if(t==4){g.fillStyle='#c8101e';g.beginPath();g.arc(0,0,120,0,7);g.fill();g.fillStyle='#fff';g.beginPath();g.arc(0,0,92,0,7);g.fill();
+    g.fillStyle='#111';g.font='bold 100px Arial';g.fillText('50',0,5)}
+})}
+const signTex=[0,1,2,3,4].map(t=>t?new THREE.CanvasTexture(signCanvas(t)):null);
+const roadCanvas=mk(512,512,(g,w,h)=>{
+  g.fillStyle='#3e3e42';g.fillRect(0,0,w,h);
+  for(let i=0;i<5000;i++){g.fillStyle=`rgba(${Math.random()<.5?0:255},${Math.random()<.5?0:255},255,.05)`;g.fillRect(Math.random()*w,Math.random()*h,2,2)}
+  g.fillStyle='#ebebeb';g.fillRect(22,0,10,h);g.fillRect(w-32,0,10,h);
+  [w/3,2*w/3].forEach(x=>{g.fillRect(x-5,20,10,176);g.fillRect(x-5,276,10,176)})});
+const roadTex=new THREE.CanvasTexture(roadCanvas);
+
+// ---------- Scene, camera, lights ----------
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+document.body.prepend(renderer.domElement);
+const scene=new THREE.Scene();
+scene.background=new THREE.Color(0x87CEEB);
+scene.fog=new THREE.Fog(0x87CEEB,2500,5000);
+const cam=new THREE.PerspectiveCamera(60,1,1,8000);
+cam.position.set(0,380,600);cam.lookAt(0,60,-800);
+scene.add(new THREE.AmbientLight(0xffffff,.55));
+const sun=new THREE.DirectionalLight(0xffffff,1);sun.position.set(-300,800,400);scene.add(sun);
+function resize(){renderer.setSize(innerWidth,innerHeight);cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix()}
+addEventListener('resize',resize);resize();
+
+const M=c=>new THREE.MeshLambertMaterial(typeof c=='object'?c:{color:c});
+const B=(w,h,d,mat)=>new THREE.Mesh(new THREE.BoxGeometry(w,h,d),mat);
+
+// ---------- World (scrollers: road, grass, trees) ----------
+const scrollers=[];
+const grey=M(0x333333), roadTop=M({map:roadTex}), grassM=M(0x4CAF50);
+for(let i=0;i<6;i++){
+  const z=500-i*1000;
+  const r=B(900,20,1000,[grey,grey,roadTop,grey,grey,grey]);r.position.set(0,-10,z);scene.add(r);scrollers.push(r);
+  const g=B(8000,10,1000,grassM);g.position.set(0,-25,z);scene.add(g);scrollers.push(g);
+}
+const trunkM=M(0x6D4C41), crownM=M(0x2E7D32);
+for(let i=0;i<8;i++)for(const s of [-1,1]){
+  const t=new THREE.Group();
+  const a=B(30,150,30,trunkM);a.position.y=75;
+  const b=B(140,140,140,crownM);b.position.y=220;
+  t.add(a,b);t.position.set(s*900,0,1125-i*750);scene.add(t);scrollers.push(t);
+}
+
+// ---------- Car (faces -Z, seen from behind) ----------
+const car=new THREE.Group();
+const part=(w,h,d,c,x,y,z,em)=>{const m=B(w,h,d,M(em?{color:c,emissive:c}:c));m.position.set(x,y,z);car.add(m)};
+part(180,60,420,0xd91414,0,55,0);
+part(170,12,140,0xc81010,0,88,-135);
+part(150,55,200,0x26334d,0,115,35);
+part(145,6,170,0xc81010,0,145,35);
+part(185,25,12,0x111111,0,40,212);part(185,25,12,0x111111,0,40,-212);
+part(30,15,5,0xff2020,-60,62,211,1);part(30,15,5,0xff2020,60,62,211,1);
+part(30,15,5,0xffffcc,-60,62,-211,1);part(30,15,5,0xffffcc,60,62,-211,1);
+for(const x of [-95,95])for(const z of [-130,130])part(25,66,66,0x0d0d0d,x,33,z);
+scene.add(car);
+
+// ---------- Signs ----------
+function spawnSign(code,side){
+  const g=new THREE.Group();
+  const pole=B(14,200,14,M(0x888888));pole.position.y=100;
+  const tex=M({map:signTex[code]}), pm=M(0x888888);
+  const plate=B(150,150,8,[pm,pm,pm,pm,tex,tex]);plate.position.y=275;
+  g.add(pole,plate);g.position.set(side*570,0,SPAWN_Z);
+  g.userData={code,answered:false};scene.add(g);signs.push(g);return g;
+}
+
+// ---------- Sound (WebAudio, no files needed) ----------
+let ac=null,eng=null,engG=null;
+function audio(){if(!ac){ac=new (window.AudioContext||window.webkitAudioContext)()}if(ac.state=='suspended')ac.resume()}
+function beep(seq,type='sine',len=.16){if(!ac)return;let t=ac.currentTime;
+  for(const f of seq){const o=ac.createOscillator(),g=ac.createGain();o.type=type;o.frequency.value=f;
+    g.gain.setValueAtTime(.25,t);g.gain.exponentialRampToValueAtTime(.001,t+len);o.connect(g);g.connect(ac.destination);o.start(t);o.stop(t+len);t+=len}}
+function engineStart(){if(!ac||eng)return;eng=ac.createOscillator();engG=ac.createGain();eng.type='sawtooth';engG.gain.value=.04;eng.connect(engG);engG.connect(ac.destination);eng.start()}
+function engineStop(){if(eng){eng.stop();eng=null}}
+
+// ---------- HUD ----------
+const $=id=>document.getElementById(id);
+for(const n of [1,2,3,4]){
+  const d=document.createElement('div');d.className='k';
+  d.innerHTML=`<img src="${signCanvas(n).toDataURL()}"><div>${ARROWS[n]}</div>`;
+  d.onpointerdown=()=>press(n);$('keys').appendChild(d);
+}
+function flash(c){const f=$('flash');f.style.background=c;f.style.opacity=.6}
+function showHud(){
+  $('score').textContent='Score: '+score;
+  $('speed').textContent='Speed: '+Math.round(speed/10)+' km/h';
+  $('time').textContent='Time: '+Math.max(0,Math.ceil(GAME_TIME-elapsed));
+}
+
+// ---------- Game flow ----------
+function reset(){
+  score=3;speed=700;expected=0;correct=0;elapsed=0;spawnT=0;active=null;
+  signs.forEach(s=>scene.remove(s));signs=[];showHud();
+}
+function start(){audio();reset();state='play';$('msg').innerHTML='';engineStart()}
+function end(win){
+  state='over';speed=0;engineStop();
+  if(!win)beep([440,370,300,220],'triangle',.25);else beep([660,880,1100],'sine',.2);
+  $('msg').innerHTML=(win?'YOU WIN!':'GAME OVER')+'<br>Score: '+score+' &nbsp;|&nbsp; Correct: '+correct+'<br><small>Press SPACE to play again</small>';
+}
+function press(code){
+  if(state!='play'||!active||active.userData.answered||active.position.z<WINDOW_Z)return;
+  active.userData.answered=true;
+  if(code===expected){score++;correct++;speed=Math.min(VMAX,speed+GAIN);beep([660,880]);flash('#2ecc71')}
+  else{score--;speed=Math.max(VMIN,speed-LOSS);beep([200,140],'sawtooth',.2);flash('#e74c3c')}
+  expected=0;active=null;
+}
+addEventListener('keydown',e=>{
+  if(e.code=='Space'){e.preventDefault();if(state!='play')start();return}
+  if(KEYS[e.key]){e.preventDefault();if(!e.repeat)press(KEYS[e.key])}
+});
+
+// ---------- Main loop ----------
+const clock=new THREE.Clock();
+function frame(){
+  requestAnimationFrame(frame);
+  const dt=Math.min(clock.getDelta(),.05);
+  if(state=='play'){
+    elapsed+=dt;spawnT+=dt;
+    const dz=speed*dt;
+    scrollers.forEach(o=>{o.position.z+=dz;if(o.position.z>1500)o.position.z-=6000});
+    signs.forEach(s=>s.position.z+=dz);
+    signs=signs.filter(s=>{if(s.position.z>DELETE_Z){scene.remove(s);return false}return true});
+    if(!expected&&spawnT>Math.max(1.5,3.5-.1*correct)){
+      spawnT=0;expected=1+Math.floor(Math.random()*4);
+      active=spawnSign(expected,Math.random()<.5?-1:1);
+    }
+    if(active&&!active.userData.answered&&active.position.z>MISS_Z){
+      active.userData.answered=true;score--;speed=Math.max(VMIN,speed-LOSS);
+      beep([200,140],'sawtooth',.2);flash('#e74c3c');expected=0;active=null;
+    }
+    car.position.y=4*Math.sin(elapsed*speed/60);
+    cam.fov=60+(speed-700)/900*12;cam.updateProjectionMatrix();
+    if(eng)eng.frequency.value=50+speed/10;
+    if(score<=0)end(false);else if(elapsed>GAME_TIME)end(true);
+    showHud();
+  }
+  const f=$('flash');f.style.opacity=Math.max(0,f.style.opacity-2.4*dt);
+  renderer.render(scene,cam);
+}
+reset();
+$('msg').innerHTML='ROAD GUARDIAN<br><small>Press the matching arrow key before each sign passes you:<br>Stop = \u2190 &nbsp; Yield = \u2193 &nbsp; No Entry = \u2191 &nbsp; Speed Limit = \u2192<br><br>Press SPACE (or tap) to start</small>';
+addEventListener('pointerdown',e=>{if(state!='play'&&!e.target.closest('.k'))start()});
+frame();
+</script>
+</body>
+</html>
